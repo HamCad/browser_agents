@@ -1,0 +1,45 @@
+# Cache check you can run on 0.7.1
+
+& (Get-Module PsGenAI) {
+    $model = Get-GenAIAgentModel
+    $filler = ((1..500) | ForEach-Object { "Record $_ : bin $($_ * 7 % 311), count $($_ * 13 % 97), status ok." }) -join "`n"
+    $m = New-Object 'System.Collections.Generic.List[object]'
+    $m.Add(@{ role = 'system'; content = "Test run $([guid]::NewGuid()). Answer with one word.`n$filler" })
+    $m.Add(@{ role = 'user'; content = 'Say ready.' })
+    $call = {
+        param($step)
+        $r = Invoke-GenAIAgentHttp -Body @{ model = $model; messages = $m.ToArray(); max_tokens = 256 }
+        $u = $r.usage; $c = 0
+        if ($u.prompt_tokens_details) { $c = [long]$u.prompt_tokens_details.cached_tokens }
+        $row = [pscustomobject]@{ Step = $step; Prompt = $u.prompt_tokens; Cached = $c
+            Pct = [int](100 * $c / [Math]::Max(1, [long]$u.prompt_tokens)); Credits = $script:genAILastHeaders['x-ratelimit-credits-used'] }
+        Start-Sleep -Seconds 5
+        $row
+    }
+    $grow = { param($text) $m.Add(@{ role = 'assistant'; content = 'ok' }); $m.Add(@{ role = 'user'; content = $text }) }
+    $rows = @(
+        & $call '1 first call'
+        & $grow 'Say two.';   & $call '2 add to the end'
+        & $grow "Say three.`n`n<reminder>Keep it short.</reminder>"; & $call '3 add, with a note'
+        & $grow 'Say four.';  & $call '4 add, note kept'
+        $m[5].content = 'Say three.'
+        & $grow 'Say five.';  & $call '5 note removed from step 3'
+        $m[1].content = 'Say ready!'
+        & $grow 'Say six.';   & $call '6 first message edited'
+        & $grow 'Say seven.'; & $call '7 add to the end again'
+    )
+    "model $model"
+    $rows | Format-Table -AutoSize | Out-String
+}
+
+# To see how far back caching shows up, run this:
+
+Get-Content "$HOME\.psgenai\Logs\usage.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } |
+    Group-Object { ([string]$_.t).Substring(0, 10) } | ForEach-Object {
+        $p = ($_.Group | Measure-Object prompt -Sum).Sum
+        $c = ($_.Group | Measure-Object cached -Sum).Sum
+        [pscustomobject]@{ Day = $_.Name; Calls = $_.Count; Prompt = $p; Cached = $c; Pct = [int](100 * $c / [Math]::Max(1, $p)) }
+    } | Format-Table -AutoSize
+
+
+
