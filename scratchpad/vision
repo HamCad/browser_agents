@@ -1,0 +1,53 @@
+& {
+    $testAll = $false
+    $cfg = @{}
+    foreach ($line in Get-Content "$HOME\.psgenai\.env") {
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$') {
+            $name = $matches[1]; $v = $matches[2].Trim()
+            if ($v -match '^"([^"]*)"' -or $v -match "^'([^']*)'") { $v = $matches[1] } else { $v = ($v -replace '\s+#.*$', '').Trim() }
+            $cfg[$name] = $v
+        }
+    }
+    $key = $cfg['GENAI_API_KEY']
+    if (-not $key) { Write-Warning 'GENAI_API_KEY is not in the .env file.'; return }
+    $base = @($cfg['POWERGENAI_BASE_URL'], $cfg['GENAI_URL'], $cfg['GENAI_BASE_URL'], 'https://api.genai.mil/v1') | Where-Object { $_ } | Select-Object -First 1
+    $base = $base.TrimEnd('/') -replace '/(chat/completions|completions|models)$', ''
+    $png = (Read-Host 'Full path of the PNG').Trim().Trim('"')
+    if (-not (Test-Path -LiteralPath $png -PathType Leaf)) { Write-Warning "File not found: $png"; return }
+    $data = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $png).ProviderPath))
+    [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+    $head = @{ Authorization = "Bearer $key" }
+    $list = Invoke-RestMethod -Uri "$base/models" -Headers $head -TimeoutSec 60
+    $models = @($list.data)
+    if (-not $testAll) {
+        $marked = @($models | Where-Object { $_.capabilities.vision -eq $true -or @($_.capabilities) -contains 'vision' })
+        if ($marked.Count) {
+            "Skipped (not listed as vision): " + (@($models | Where-Object { $marked -notcontains $_ } | ForEach-Object { $_.id }) -join ', ')
+            $models = $marked
+        } else { 'The model list marks no model as vision, so every model is tested.' }
+    }
+    $text = @{ type = 'text'; text = 'What text or numbers are in the picture? If you see no picture, reply only NO_IMAGE.' }
+    $pic = @{ type = 'image_url'; image_url = @{ url = "data:image/png;base64,$data" } }
+    $out = Join-Path $HOME 'vision-check.txt'
+    $rows = foreach ($m in $models) {
+        Write-Host "Testing $($m.id) ..."
+        $row = [ordered]@{ model = $m.id }
+        foreach ($case in 'noPicture', 'withPicture') {
+            $parts = @($text); if ($case -eq 'withPicture') { $parts = @($text, $pic) }
+            $body = @{ model = $m.id; messages = @(@{ role = 'user'; content = $parts }) } | ConvertTo-Json -Depth 8
+            try {
+                $r = Invoke-RestMethod -Uri "$base/chat/completions" -Method Post -Headers $head -ContentType 'application/json' -Body $body -TimeoutSec 300
+                $row["$case tokens"] = $r.usage.prompt_tokens
+                $reply = ([string]$r.choices[0].message.content -replace '\s+', ' ').Trim()
+            } catch {
+                $row["$case tokens"] = '-'
+                $reply = "ERROR: $($_.Exception.Message) $($_.ErrorDetails.Message)" -replace '\s+', ' '
+            }
+            if ($reply.Length -gt 200) { $reply = $reply.Substring(0, 200) + '...' }
+            $row["$case reply"] = $reply
+        }
+        [pscustomobject]$row
+    }
+    $rows | Format-List | Out-String -Width 200 | Tee-Object -FilePath $out
+    "Saved to $out"
+}
