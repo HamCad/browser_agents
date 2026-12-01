@@ -1,3 +1,112 @@
+& {
+    # ---- settings you can change ----
+    $models  = @('gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-neon-withtools')
+    $all     = $false      # $true = every non-embedding model on the endpoint (ignores $models)
+    $only    = @('control', 'A', 'M', 'F', 'S', 'S3', 'T')   # which cases to run
+    $maxTok  = 4000        # reply limit per request (thinking models need room)
+    # ---------------------------------
+    $cfg = @{}
+    foreach ($line in Get-Content "$HOME\.psgenai\.env") {
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$') {
+            $v = $matches[2].Trim(); $name = $matches[1]
+            if ($v -match '^"([^"]*)"' -or $v -match "^'([^']*)'") { $v = $matches[1] } else { $v = ($v -replace '\s+#.*$', '').Trim() }
+            $cfg[$name] = $v
+        }
+    }
+    $key = $cfg['GENAI_API_KEY']
+    if (-not $key) { Write-Warning 'GENAI_API_KEY is not in the .env file.'; return }
+    $base = @($cfg['POWERGENAI_BASE_URL'], $cfg['GENAI_URL'], $cfg['GENAI_BASE_URL'], 'https://api.genai.mil/v1') | Where-Object { $_ } | Select-Object -First 1
+    $base = $base.TrimEnd('/') -replace '/(chat/completions|completions|models)$', ''
+    [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+    $head = @{ Authorization = "Bearer $key" }
+    $list = @((Invoke-RestMethod -Uri "$base/models" -Headers $head -TimeoutSec 60).data)
+    $ids = @($list | ForEach-Object { $_.id } | Where-Object { $_ -notmatch 'embed' })
+    if ($all) { $models = $ids }
+    $unknown = @($models | Where-Object { $ids -notcontains $_ })
+    if ($unknown.Count) { Write-Warning ('Not on the endpoint, skipped: ' + ($unknown -join ', ')); $models = @($models | Where-Object { $ids -contains $_ }) }
+    $run = Get-Random -Minimum 1000 -Maximum 9999
+    $filler = { param($n) (1..$n | ForEach-Object { "Reference note {0:D4}: the maintenance log entry was reviewed and filed without further comment." -f $_ }) -join "`n" }
+    $small = & $filler 40
+    $big = & $filler 420
+
+    function Ask($model, $msgs) {
+        $b = @{ model = $model; max_tokens = $maxTok; messages = @($msgs) } | ConvertTo-Json -Depth 8
+        try {
+            $r = Invoke-RestMethod -Uri "$base/chat/completions" -Method Post -Headers $head -ContentType 'application/json' -Body $b -TimeoutSec 600
+            $cached = 0
+            if ($r.usage.prompt_tokens_details -and $r.usage.prompt_tokens_details.cached_tokens) { $cached = $r.usage.prompt_tokens_details.cached_tokens }
+            return @{ Text = ([string]$r.choices[0].message.content); Prompt = $r.usage.prompt_tokens; Cached = $cached; Error = '' }
+        } catch {
+            return @{ Text = ''; Prompt = '-'; Cached = '-'; Error = (("$($_.Exception.Message) $($_.ErrorDetails.Message)") -replace '\s+', ' ') }
+        }
+    }
+    function U($t) { @{ role = 'user'; content = $t } }
+    function A($t) { @{ role = 'assistant'; content = $t } }
+    function Chain($model, $w1, $w2, $w3) {
+        # three setup turns, one word each; the model's own replies are kept, like the agent does
+        $m = New-Object System.Collections.ArrayList
+        $texts = @("Setup. Remember these code words for later. Word one: $w1`n$small`nReply only ACK.", "Also remember word two: $w2. Reply only ACK.", "Also remember word three: $w3. Reply only ACK.")
+        foreach ($t in $texts) {
+            [void]$m.Add((U $t)); $r = Ask $model $m
+            if ($r.Error) { return @{ Error = $r.Error } }
+            [void]$m.Add((A $r.Text))
+        }
+        return @{ Msgs = $m; Texts = $texts; Error = '' }
+    }
+    $rows = New-Object System.Collections.ArrayList
+    function Add-Row($model, $case, $r, $expect) {
+        $found = 0; foreach ($e in $expect) { if ($r.Text -match [regex]::Escape($e)) { $found++ } }
+        $t = ($r.Text -replace '\s+', ' ').Trim(); if ($r.Error) { $t = 'ERROR: ' + $r.Error }
+        if ($t.Length -gt 70) { $t = $t.Substring(0, 70) + '...' }
+        [void]$rows.Add([pscustomobject][ordered]@{ Model = $model; Case = $case; Prompt = $r.Prompt; Cached = $r.Cached; Found = "$found/$(@($expect).Count)"; Reply = $t })
+    }
+    $question = 'What are the three code words? List all three exactly.'
+    foreach ($model in $models) {
+        Write-Host "Testing $model ..."
+        foreach ($case in @('control', 'A', 'M', 'F')) {
+            if ($only -notcontains $case) { continue }
+            $w1 = "QUARTZ-$run-$case"; $w2 = "COBALT-$run-$case"; $w3 = "AMBER-$run-$case"
+            $c = Chain $model $w1 $w2 $w3
+            if ($c.Error) { Add-Row $model $case @{ Text = ''; Prompt = '-'; Cached = '-'; Error = $c.Error } @(); continue }
+            $msgs = New-Object System.Collections.ArrayList; $msgs.AddRange($c.Msgs)
+            $expect = @($w1, $w2, $w3)
+            if ($case -eq 'A') { $msgs[5] = A ([string]$msgs[5].content + ' (edited)') }
+            if ($case -eq 'M') { $w2b = "SILVER-$run-M"; $msgs[2] = U ($c.Texts[1] -replace [regex]::Escape($w2), $w2b); $expect = @($w1, $w2b, $w3) }
+            if ($case -eq 'F') { $w1b = "SILVER-$run-F"; $msgs[0] = U ($c.Texts[0] -replace [regex]::Escape($w1), $w1b); $expect = @($w1b, $w2, $w3) }
+            [void]$msgs.Add((U $question))
+            Add-Row $model $case (Ask $model $msgs) $expect
+        }
+        if ($only -contains 'S') {
+            $w = @("QUARTZ-$run-S", "COBALT-$run-S", "AMBER-$run-S")
+            Add-Row $model 'S' (Ask $model @((U "Earlier conversation, summarised: the three code words were $($w -join ', '). $question"))) $w
+        }
+        if ($only -contains 'S3') {
+            $w = @("QUARTZ-$run-S3", "COBALT-$run-S3", "AMBER-$run-S3")
+            Add-Row $model 'S3' (Ask $model @((U "[Earlier conversation summary]`nThe user gave three code words: $($w -join ', ')."), (A 'Understood.'), (U $question))) $w
+        }
+        if ($only -contains 'T') {
+            $we = "ZENITH-$run-T"
+            $m = New-Object System.Collections.ArrayList
+            [void]$m.Add((U "$big`nThe end word is $we. Reply only ACK."))
+            $r1 = Ask $model $m
+            if ($r1.Error) { Add-Row $model 'T' $r1 @($we); continue }
+            Write-Host "   T first request: $($r1.Prompt) prompt tokens"
+            [void]$m.Add((A $r1.Text)); [void]$m.Add((U 'What was the end word? Answer with the word only.'))
+            $r2 = Ask $model $m
+            Add-Row $model 'T' $r2 @($we)
+            $rows[$rows.Count - 1].Reply = "(first request $($r1.Prompt) tokens) " + $rows[$rows.Count - 1].Reply
+        }
+    }
+    $out = Join-Path $HOME 'codeword2.txt'
+    $rows | Format-Table -AutoSize | Out-String -Width 220 | Tee-Object -FilePath $out
+    "Saved to $out"
+}
+
+
+
+
+---
+
 # Cache check you can run on 0.7.1
 
 & (Get-Module PsGenAI) {
